@@ -45,10 +45,13 @@ def main():
     harness.java_run(build, classes, dependencies, ORACLE, [expected], 'java')
 
     with (build / 'rust.log').open('w', encoding='utf-8') as log:
-        subprocess.run(['cargo', 'test', '--locked', '-p', 'horizon-client', '--lib',
-                        TEST, '--', '--exact', '--ignored', '--nocapture'],
-                       cwd=lab.ROOT, env=lab.game_env(HORIZON_TEST_RESOURCES=args.resources.resolve()),
-                       stdout=log, stderr=subprocess.STDOUT, check=True, timeout=3600)
+        done = subprocess.run(['cargo', 'test', '--locked', '-p', 'horizon-client', '--lib',
+                               TEST, '--', '--exact', '--ignored', '--nocapture'],
+                              cwd=lab.ROOT, env=lab.game_env(HORIZON_TEST_RESOURCES=args.resources.resolve()),
+                              stdout=log, stderr=subprocess.STDOUT, timeout=3600)
+    if done.returncode:
+        print((build / 'rust.log').read_text(encoding='utf-8')[-6000:])
+        raise SystemExit(done.returncode)
     output = (build / 'rust.log').read_text(encoding='utf-8')
     lines = [line.removeprefix(PREFIX) for line in output.splitlines() if line.startswith(PREFIX)]
     actual = build / 'rust.txt'
