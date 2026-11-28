@@ -12642,6 +12642,7 @@ impl Renderer {
         {
             hdr.tonemap(encoder, timing.as_mut());
         }
+        let mut fused_end = 0;
         if !frame.screen.is_empty() {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
                 view: view_target,
@@ -12668,6 +12669,18 @@ impl Renderer {
                 };
                 pass.set_pipeline(&self.screen_pipelines[blend + (quad.sampling & 3) as usize]);
                 pass.draw_indexed(0..6, (i * 4) as i32, 0..1);
+            }
+            // Reuse the color attachment only when nothing draws between screen effects and HUD.
+            if self.info.backend == wgpu::Backend::Metal
+                && self.hdr.is_none()
+                && overlay.real
+                && overlay.crosshair == 0
+                && frame.menu_blur.is_none()
+                && timing.is_none()
+                && self.config.width != 0
+                && self.config.height != 0
+            {
+                fused_end = self.hud.draw_color_prefix(&mut pass, frame.hud);
             }
         }
         if let Some(hdr) = &self.hdr {
@@ -12808,7 +12821,7 @@ impl Renderer {
             self.depth.as_ref().expect(WINDOW_DEPTH),
             frame.hud,
             [self.config.width, self.config.height],
-            blur_at..frame.hud.vertices.len() as u32,
+            blur_at.max(fused_end)..frame.hud.vertices.len() as u32,
             timing.as_mut(),
         );
         if overlay.real {

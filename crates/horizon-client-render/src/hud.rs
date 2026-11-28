@@ -2066,6 +2066,16 @@ impl HudBatch {
         }
         out
     }
+    /// End of the leading vertices that don't need a depth attachment.
+    fn color_prefix_end(&self) -> u32 {
+        let len = self.vertices.len() as u32;
+        self.blends
+            .iter()
+            .find(|(range, blend)| {
+                !range.is_empty() && matches!(blend, Blend::Depth(_) | Blend::DepthGlint(_))
+            })
+            .map_or(len, |(range, _)| range.start.min(len))
+    }
     fn runs_in(
         &self,
         vertices: std::ops::Range<u32>,
@@ -3258,6 +3268,18 @@ impl HudRenderer {
             None,
         );
     }
+    /// Draw the leading color-only HUD runs in an existing SDR color pass.
+    pub(crate) fn draw_color_prefix(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &HudBatch,
+    ) -> u32 {
+        let end = batch.color_prefix_end();
+        if end != 0 {
+            self.draw_runs(pass, batch, &batch.runs_in(0..end), false);
+        }
+        end
+    }
     /// Draw part of the prepared batch, preserving its blend/depth runs.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_range(
@@ -3325,8 +3347,6 @@ impl HudRenderer {
                 }),
                 ..Default::default()
             });
-            pass.set_bind_group(0, &self.group, &[]);
-            pass.set_vertex_buffer(0, self.buffer.slice(..));
             if let Some(clip) = clip {
                 let [x, y, w, h] = clip.map(|v| (v as f32 * self.zoom) as u32);
                 let (x, y) = (x.min(size[0]), y.min(size[1]));
@@ -3337,61 +3357,73 @@ impl HudRenderer {
                 }
                 pass.set_scissor_rect(x, y, w, h);
             }
-            for (range, blend) in &runs[at..end] {
-                let pipeline = match blend {
-                    Blend::Picture(id) => {
-                        self.draw_picture(&mut pass, *id, range.clone(), coverage.is_some());
-                        continue;
+            self.draw_runs(&mut pass, batch, &runs[at..end], coverage.is_some());
+            at = end;
+        }
+    }
+
+    fn draw_runs(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        batch: &HudBatch,
+        runs: &[(std::ops::Range<u32>, Blend)],
+        coverage: bool,
+    ) {
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.buffer.slice(..));
+        for (range, blend) in runs {
+            let pipeline = match blend {
+                Blend::Picture(id) => {
+                    self.draw_picture(pass, *id, range.clone(), coverage);
+                    continue;
+                }
+                Blend::Alpha => &self.pipeline,
+                Blend::Invert => &self.invert_pipeline,
+                Blend::Additive => &self.additive_pipeline,
+                Blend::Depth(_) => &self.depth_pipeline,
+                Blend::DepthGlint(_) => &self.depth_glint_pipeline,
+                Blend::Vignette => &self.vignette_pipeline,
+                Blend::EndPortal => &self.end_portal_pipeline,
+                Blend::CitGlint(blend) => {
+                    if let Some(cit) = &self.cit_glint {
+                        cit.draw(pass, *blend, range.clone(), coverage);
                     }
-                    Blend::Alpha => &self.pipeline,
-                    Blend::Invert => &self.invert_pipeline,
-                    Blend::Additive => &self.additive_pipeline,
-                    Blend::Depth(_) => &self.depth_pipeline,
-                    Blend::DepthGlint(_) => &self.depth_glint_pipeline,
-                    Blend::Vignette => &self.vignette_pipeline,
-                    Blend::EndPortal => &self.end_portal_pipeline,
-                    Blend::CitGlint(blend) => {
-                        if let Some(cit) = &self.cit_glint {
-                            cit.draw(&mut pass, *blend, range.clone(), coverage.is_some());
-                        }
-                        continue;
-                    }
-                    Blend::PackBlit(id) => {
-                        if let (Some(pack), Some(group)) =
-                            (&self.pack_blit, self.pack_blit_groups.get(id))
-                        {
-                            pack.draw_with(&mut pass, group, range.clone(), coverage.is_some());
-                            pass.set_bind_group(0, &self.group, &[]);
-                        }
-                        continue;
-                    }
-                    Blend::PackBlitNative(id)
-                        if self.pack_blit.is_some() && self.pack_blit_groups.contains_key(id) =>
+                    continue;
+                }
+                Blend::PackBlit(id) => {
+                    if let (Some(pack), Some(group)) =
+                        (&self.pack_blit, self.pack_blit_groups.get(id))
                     {
-                        continue;
+                        pack.draw_with(pass, group, range.clone(), coverage);
+                        pass.set_bind_group(0, &self.group, &[]);
                     }
-                    Blend::PackBlitNative(_) => &self.pipeline,
-                };
-                let pipeline = pipeline.get(coverage.is_some());
-                match &self.pack_text {
-                    Some(pack_text) if *blend == Blend::Alpha => {
-                        for (part, text) in pack_text::text_runs(&batch.vertices, range.clone()) {
-                            if text {
-                                pack_text.draw(&mut pass, part, coverage.is_some());
-                                pass.set_bind_group(0, &self.group, &[]);
-                            } else {
-                                pass.set_pipeline(pipeline);
-                                pass.draw(part, 0..1);
-                            }
+                    continue;
+                }
+                Blend::PackBlitNative(id)
+                    if self.pack_blit.is_some() && self.pack_blit_groups.contains_key(id) =>
+                {
+                    continue;
+                }
+                Blend::PackBlitNative(_) => &self.pipeline,
+            };
+            let pipeline = pipeline.get(coverage);
+            match &self.pack_text {
+                Some(pack_text) if *blend == Blend::Alpha => {
+                    for (part, text) in pack_text::text_runs(&batch.vertices, range.clone()) {
+                        if text {
+                            pack_text.draw(pass, part, coverage);
+                            pass.set_bind_group(0, &self.group, &[]);
+                        } else {
+                            pass.set_pipeline(pipeline);
+                            pass.draw(part, 0..1);
                         }
-                    }
-                    _ => {
-                        pass.set_pipeline(pipeline);
-                        pass.draw(range.clone(), 0..1);
                     }
                 }
+                _ => {
+                    pass.set_pipeline(pipeline);
+                    pass.draw(range.clone(), 0..1);
+                }
             }
-            at = end;
         }
     }
 }
@@ -6052,6 +6084,48 @@ texture=wide",
                 .flat_map(|(range, blend)| range.map(move |v| (v, blend)))
                 .collect();
             assert_eq!(actual, expected, "blur at {split}");
+        }
+    }
+
+    #[test]
+    fn color_prefix_preserves_hud_run_order() {
+        use Blend::{Alpha, Invert};
+        let mut batch = HudBatch::scratch([854, 480]);
+        let clip = [0, 0, 10, 10];
+        let depth = Blend::Depth(clip);
+        let glint = Blend::DepthGlint(clip);
+        assert_eq!(batch.color_prefix_end(), 0);
+
+        for _ in 0..6 {
+            batch.quad_3d([[0.0, 0.0, 0.5]; 4], [[0.0; 2]; 4], 0);
+        }
+        batch.blends = vec![(0..0, depth), (6..12, Invert)];
+        let end = batch.color_prefix_end();
+        assert_eq!(end, 36);
+        assert_eq!(
+            batch.runs_in(0..end).as_slice(),
+            &[(0..6, Alpha), (6..12, Invert), (12..36, Alpha)]
+        );
+        batch.blends.push((42..48, depth));
+        assert_eq!(batch.color_prefix_end(), 36);
+        batch.blends.truncate(2);
+        batch.blends[0] = (0..6, depth);
+        assert_eq!(batch.color_prefix_end(), 0);
+        batch.blends[0] = (0..0, depth);
+
+        batch.blends.extend([(18..24, depth), (24..30, glint)]);
+        for first_depth in [depth, glint] {
+            batch.blends[2].1 = first_depth;
+            let end = batch.color_prefix_end();
+            assert_eq!(end, 18);
+            assert_eq!(
+                batch.runs_in(0..end).as_slice(),
+                &[(0..6, Alpha), (6..12, Invert), (12..18, Alpha)]
+            );
+            assert_eq!(
+                batch.runs_in(end..36).as_slice(),
+                &[(18..24, first_depth), (24..30, glint), (30..36, Alpha)]
+            );
         }
     }
     #[test]

@@ -182,6 +182,11 @@ silhouette vertices give reliable screen bounds. GPU-posed outlines, uncertain o
 and other backends keep full-screen draws. Silhouette draws, attachment clears and target memory are
 unchanged. No FPS gain has been measured for this change.
 
+On Metal SDR, an existing screen-effects pass draws the leading color-only HUD runs on real
+frames of nonzero size with no 3D crosshair, menu blur, or per-pass timing. Generated frames
+and frames with per-pass timing keep the passes separate. Depth-tested HUD runs stay in their
+own passes.
+
 ## Benchmark
 
 `tools/graphics_bench.py` opens a fresh creative world (seed 1234) on a virtual screen and flies the camera along four fixed 192-block paths, over a village, a forest, the ocean and a mountain, at render distances 8, 16 and 32, one game per distance. Each flight takes 12 seconds and reports average FPS, 1% lows, frame-time percentiles, CPU time per frame (frame time minus waits for the GPU, the display and the limiter), the split of that CPU time (world update, ticks, frame preparation, renderer) for all frames and for the slowest 1%, and GPU time per frame from timestamp queries.
