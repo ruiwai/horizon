@@ -11,10 +11,7 @@ struct PostOut {
 // screenquad.vsh, with v running down the rows as wgpu's textures do.
 @vertex fn vs_quad(@builtin(vertex_index) i: u32) -> PostOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var out: PostOut;
-    out.clip = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-    out.uv = vec2(p.x, 1.0 - p.y);
-    return out;
+    return PostOut(vec4(p * 2.0 - 1.0, 0.0, 1.0), vec2(p.x, 1.0 - p.y));
 }
 
 fn tap(uv: vec2<f32>) -> vec4<f32> {
