@@ -9929,6 +9929,7 @@ impl Renderer {
             frame.glowing,
             (outline_base, outlined / 4),
             [self.config.width, self.config.height],
+            (self.info.backend == wgpu::Backend::Metal).then_some(jittered),
         );
         let pack_tilt = self
             .external

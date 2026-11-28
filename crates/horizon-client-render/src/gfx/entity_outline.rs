@@ -3,10 +3,77 @@
 //! (`RenderTypes.outline`), the `entity_outline` post chain over them (`entity_sobel`, then
 //! `entity_outline_box_blur` across and up). The upward blur blends directly onto the
 //! frame after the hand (`LevelRenderer.blitEntityOutline`).
+use glam::{DVec2, Mat4, Vec2, Vec3};
+
 use super::Vertex;
 
 /// `entityOutlineTarget`'s `GpuFormat.RGBA8_UNORM`.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Bounds the three post draws, or returns `None` to draw over the whole viewport.
+fn post_scissor(
+    silhouettes: &[Vertex],
+    size: [u32; 2],
+    projection: Option<Mat4>,
+    posed_quads: u32,
+) -> Option<[u32; 4]> {
+    let projection = projection?;
+    if posed_quads != 0 || !(4..=2048).contains(&silhouettes.len()) || size.contains(&0) {
+        return None;
+    }
+    if !projection.is_finite() {
+        return None;
+    }
+    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for v in silhouettes {
+        let p = Vec3::from_array(v.pos);
+        if !p.is_finite() {
+            return None;
+        }
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let abs_projection = Mat4::from_cols_array(&projection.to_cols_array().map(f32::abs));
+    let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    // With positive w, each projected coordinate is a w-weighted average of the corners'.
+    for i in 0..8 {
+        let p = Vec3::new(
+            [min.x, max.x][i & 1],
+            [min.y, max.y][i >> 1 & 1],
+            [min.z, max.z][i >> 2],
+        )
+        .extend(1.0);
+        let clip = projection * p;
+        // Allow for different f32 dot-product evaluation on CPU and GPU, even with cancellation.
+        // With |NDC| <= 4, this keeps the resulting projection error under half a pixel.
+        let error = (abs_projection * p.abs()).max_element().max(1.0) * (16.0 * f32::EPSILON);
+        if !clip.is_finite()
+            || !error.is_finite()
+            || clip.w <= error
+            || clip.z <= error
+            || clip.w - clip.z <= 2.0 * error
+            || error / clip.w > 0.125 / size[0].max(size[1]) as f32
+        {
+            return None;
+        }
+        let ndc = Vec2::new(clip.x, -clip.y) / clip.w; // Framebuffer y runs down.
+        if ndc.abs().max_element() > 4.0 {
+            return None;
+        }
+        lo = lo.min(ndc);
+        hi = hi.max(ndc);
+    }
+    if lo.cmpge(hi).any() || lo.cmpge(Vec2::ONE).any() || hi.cmple(Vec2::NEG_ONE).any() {
+        return None;
+    }
+    let extent = DVec2::new(f64::from(size[0]), f64::from(size[1]));
+    let pixel = |ndc: Vec2| (ndc.as_dvec2() + 1.0) * 0.5 * extent;
+    let clamped = |p: DVec2| p.clamp(DVec2::ZERO, extent).as_uvec2().to_array();
+    // One Sobel texel, two blur texels per axis, and one for raster/rounding safety.
+    let [x, y] = clamped(pixel(lo).floor() - 4.0);
+    let [r, b] = clamped(pixel(hi).ceil() + 4.0);
+    (x < r && y < b && (x != 0 || y != 0 || [r, b] != size)).then(|| [x, y, r - x, b - y])
+}
 
 struct Targets {
     size: [u32; 2],
@@ -30,6 +97,7 @@ pub(super) struct EntityOutline {
     quads: u32,
     /// The silhouettes posed on the GPU: first vertex in the entity buffer, quads.
     posed: (u32, u32),
+    post_scissor: Option<[u32; 4]>,
     targets: Option<Targets>,
     /// The size its targets had no room at (#13624): not tried again there until no entity
     /// glows.
@@ -163,6 +231,7 @@ impl EntityOutline {
             capacity: 256,
             quads: 0,
             posed: (0, 0),
+            post_scissor: None,
             targets: None,
             no_room: None,
         }
@@ -182,6 +251,7 @@ impl EntityOutline {
     /// none gives the targets' video memory back until an entity glows again.
     /// `posed`: where the silhouettes posed on the GPU start in the entity
     /// buffer (`entity_skin`'s outline jobs), and how many quads they are.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -190,7 +260,9 @@ impl EntityOutline {
         silhouettes: &[Vertex],
         posed: (u32, u32),
         size: [u32; 2],
+        projection: Option<Mat4>,
     ) {
+        self.post_scissor = post_scissor(silhouettes, size, projection, posed.1);
         self.quads = (silhouettes.len() / 4) as u32;
         self.posed = posed;
         if self.quads == 0 && posed.1 == 0 {
@@ -338,8 +410,68 @@ impl EntityOutline {
             let mut pass = begin(encoder, label, view, load, timing.as_deref_mut());
             pass.set_pipeline(&self.passes[i]);
             pass.set_bind_group(0, &t.groups[i], &[]);
+            if let Some([x, y, width, height]) = self.post_scissor {
+                pass.set_scissor_rect(x, y, width, height);
+            }
             pass.draw(0..3, 0..1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn metal_outline_post_scissor_cpu() {
+        let quad = |[left, bottom]: [f32; 2], [right, top]: [f32; 2]| {
+            [[left, bottom], [right, bottom], [right, top], [left, top]].map(|[x, y]| Vertex {
+                pos: [x, y, 0.5],
+                ..Vertex::zeroed()
+            })
+        };
+        let size = [160, 96];
+        let identity = Some(Mat4::IDENTITY);
+        let bounds = |verts: &[Vertex]| post_scissor(verts, size, identity, 0);
+        let inside = quad([-0.5, 0.25], [0.25, 0.5]);
+        let fractional = quad([-0.51, 0.24], [0.26, 0.49]);
+        let clipped = quad([-1.25, -0.5], [-0.5, 1.25]);
+        assert_eq!(bounds(&inside), Some([36, 20, 68, 20]));
+        assert_eq!(bounds(&fractional), Some([35, 20, 70, 21]));
+        assert_eq!(bounds(&clipped), Some([0, 0, 44, 76]));
+        let mut scaled_w = Mat4::IDENTITY;
+        scaled_w.w_axis.w = 2.0;
+        let doubled = quad([-1.0, 0.5], [0.5, 1.0]);
+        let projected = post_scissor(&doubled, size, Some(scaled_w), 0);
+        assert_eq!(projected, bounds(&inside));
+
+        assert_eq!(post_scissor(&inside, size, None, 0), None);
+        assert_eq!(post_scissor(&inside, size, identity, 1), None);
+        assert_eq!(bounds(&[]), None);
+        let mut large = [inside[0]; 2049];
+        large[..4].copy_from_slice(&inside);
+        assert_eq!(bounds(&large), None);
+        assert_eq!(bounds(&quad([1.01, 0.25], [1.25, 0.5])), None);
+        assert_eq!(bounds(&quad([-1.0, -1.0], [1.0, 1.0])), None);
+
+        let mut invalid = inside;
+        // The renderer uses reversed Z: z = w at the near plane.
+        invalid[0].pos[2] = 1.01;
+        assert_eq!(bounds(&invalid), None);
+        invalid[0].pos[2] = -0.01;
+        assert_eq!(bounds(&invalid), None);
+        invalid[0].pos[2] = f32::NAN;
+        assert_eq!(bounds(&invalid), None);
+
+        // This projects back to the same rectangle, but the dot product cancels large terms.
+        let offset = 1_048_576.0;
+        let far = inside.map(|mut v| {
+            v.pos[0] += offset;
+            v
+        });
+        let cancel = Mat4::from_translation(Vec3::new(-offset, 0.0, 0.0));
+        assert_eq!(post_scissor(&far, size, Some(cancel), 0), None);
     }
 }
 

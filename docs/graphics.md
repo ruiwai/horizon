@@ -177,6 +177,11 @@ optimization is disabled for the rest of the process. No FPS gain has been measu
 An unresolved `minecraft:end_of_frame` uses normal usage; a sole request can use attachment-only after a cached
 miss in that resource generation. Non-blurred in-world UI can use attachment-only if nothing needs a copy.
 
+On Metal, the three entity outline post draws use a padded scissor by default when at most 2,048 CPU
+silhouette vertices give reliable screen bounds. GPU-posed outlines, uncertain or full-screen bounds,
+and other backends keep full-screen draws. Silhouette draws, attachment clears and target memory are
+unchanged. No FPS gain has been measured for this change.
+
 ## Benchmark
 
 `tools/graphics_bench.py` opens a fresh creative world (seed 1234) on a virtual screen and flies the camera along four fixed 192-block paths, over a village, a forest, the ocean and a mountain, at render distances 8, 16 and 32, one game per distance. Each flight takes 12 seconds and reports average FPS, 1% lows, frame-time percentiles, CPU time per frame (frame time minus waits for the GPU, the display and the limiter), the split of that CPU time (world update, ticks, frame preparation, renderer) for all frames and for the slowest 1%, and GPU time per frame from timestamp queries.
