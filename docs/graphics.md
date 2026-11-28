@@ -161,6 +161,16 @@ Not implemented: anisotropic filtering (wgpu needs linear magnification for it, 
 
 It runs only in frames drawn flat (Metal past `flat::MIN_SECTIONS` sections in view, or `HORIZON_FLAT_DRAWS=1` elsewhere), with or without occlusion culling. Frames with a shader pack's terrain, one of Horizon's own packs with a material stage or a shadow pass, a pack's surface target, and the title screen keep the normal solid passes, as do translucent terrain and the water mirror's own pass.
 
+## Metal framebuffer-only (experimental)
+
+`HORIZON_METAL_FRAMEBUFFER_ONLY=1` opts in at renderer creation on macOS Metal. Ordinary SDR world frames on
+non-sRGB BGRA8 or RGBA8 surface textures use render-attachment-only drawables. Compatibility frames restore the
+normal usage for features such as shader packs, menu blur, screenshots, and frame generation. Usage transitions
+can wait for queued work; offscreen rendering does not switch the surface. If a transition is refused, the
+experiment is disabled for the rest of the process. There is no known FPS gain.
+An unresolved `minecraft:end_of_frame` uses normal usage; a sole request can use attachment-only after a cached
+miss in that resource generation. Non-blurred in-world UI can use attachment-only if nothing needs a copy.
+
 ## Benchmark
 
 `tools/graphics_bench.py` opens a fresh creative world (seed 1234) on a virtual screen and flies the camera along four fixed 192-block paths, over a village, a forest, the ocean and a mountain, at render distances 8, 16 and 32, one game per distance. Each flight takes 12 seconds and reports average FPS, 1% lows, frame-time percentiles, CPU time per frame (frame time minus waits for the GPU, the display and the limiter), the split of that CPU time (world update, ticks, frame preparation, renderer) for all frames and for the slowest 1%, and GPU time per frame from timestamp queries.

@@ -2,14 +2,95 @@
 //! an adapter that can't present to the window gives way to another of its backend
 //! (#13493).
 use super::{
-    Renderer, check_layers, cull, describe_adapter, is_software, oit, pack_timing, startup_step,
-    surface_format, timing,
+    Frame, Renderer, check_layers, cull, describe_adapter, is_software, native_render, oit,
+    pack_timing, startup_step, surface_format, timing,
 };
+use crate::post_chain::PostEffects;
 // Mesh shader capability negotiation on request (spec #17243 step 1).
 #[path = "mesh_shader.rs"]
 pub(super) mod mesh_shader;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use wgpu::TextureFormat::{Bgra8Unorm, Rgba8Unorm};
+use wgpu::TextureUsages as Usage;
 use winit::window::Window;
+
+static FRAMEBUFFER_ONLY_REFUSED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn metal_normal_usage(
+    metal_window: bool,
+    config: &wgpu::SurfaceConfiguration,
+) -> Option<Usage> {
+    (cfg!(target_os = "macos")
+        && metal_window
+        && matches!(config.format, Bgra8Unorm | Rgba8Unorm)
+        && !FRAMEBUFFER_ONLY_REFUSED.load(Ordering::Relaxed)
+        && std::env::var_os("HORIZON_METAL_FRAMEBUFFER_ONLY").is_some_and(|value| value == "1"))
+    .then_some(config.usage)
+}
+
+fn usage_change(current: Usage, normal: Usage, ordinary: bool) -> Option<Usage> {
+    let fast = Usage::RENDER_ATTACHMENT;
+    let wanted = if ordinary { fast } else { normal };
+    (wanted != current).then_some(wanted)
+}
+
+impl Renderer {
+    /// Route before readback preparation and acquisition. Offscreen targets keep their usage.
+    pub(super) fn choose_surface_usage(&mut self, frame: &Frame) -> bool {
+        let (Some(normal), Some(surface)) = (self.metal_normal_usage, &self.surface) else {
+            return true;
+        };
+        if self.surface_unconfigured {
+            self.framebuffer_only_refused(false);
+            return true;
+        }
+        let format = self.config.format;
+        let ordinary = !frame.title
+            && self.hdr.is_none()
+            && self.output.frame.format == format
+            && self.output.frame.overlay_format == format
+            && self.shader_pack_kind().is_none()
+            && self.external.is_none()
+            && frame.menu_blur.is_none()
+            && self.frame_export.is_none()
+            && !self.frame_gen.on
+            && self.screenshot.is_none()
+            && !native_render::world_drawn_hooked()
+            && !native_render::world_views_hooked()
+            && !native_render::hand_drawn_hooked()
+            && PostEffects::can_skip_for_surface(self.post_effects.as_ref(), &frame.post_effects);
+        let Some(usage) = usage_change(self.config.usage, normal, ordinary) else {
+            return true;
+        };
+        self.frame_gen.stop_to_configure();
+        self.queue.wait();
+        self.config.usage = usage;
+        if let Err(e) = Self::configure(
+            &self.device,
+            surface,
+            &self.surface_config(),
+            self.hdr.as_ref(),
+            &self.device_lost,
+        ) {
+            log::warn!("Metal framebuffer-only refused ({e}); restoring normal surface usage");
+            self.framebuffer_only_refused(true);
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn framebuffer_only_refused(&mut self, usage_transition: bool) {
+        if let Some(normal) = self.metal_normal_usage
+            && (usage_transition || self.config.usage != normal)
+        {
+            FRAMEBUFFER_ONLY_REFUSED.store(true, Ordering::Relaxed);
+            self.metal_normal_usage = None;
+            self.config.usage = normal;
+            self.surface_unconfigured = true;
+        }
+    }
+}
 
 /// Video memory the allocator shares out in blocks of 4-16 MiB (Vulkan and DirectX 12); a
 /// buffer or texture larger than a block gets a block of exactly its size, which is freed
@@ -297,7 +378,20 @@ pub(super) fn log_sprite_split(info: &wgpu::AdapterInfo, split: u32, layers: u32
 }
 #[cfg(test)]
 mod tests {
-    use super::{AdapterChoice, pick_adapter};
+    use super::{AdapterChoice, Usage, pick_adapter, usage_change};
+
+    #[test]
+    fn metal_framebuffer_only_restores_exact_usage() {
+        let attachment = Usage::RENDER_ATTACHMENT;
+        let normal = attachment | Usage::COPY_SRC | Usage::COPY_DST | Usage::TEXTURE_BINDING;
+        let mut current = normal;
+        for (ordinary, wanted) in [(true, attachment), (false, normal), (true, attachment)] {
+            assert_eq!(usage_change(current, normal, ordinary), Some(wanted));
+            current = wanted;
+            assert_eq!(usage_change(current, normal, ordinary), None);
+        }
+    }
+
     /// #13493: a hybrid laptop under Wayland. The NVIDIA GPU can't present to the window,
     /// so the integrated GPU that drives the compositor is next, never the one that failed.
     #[test]

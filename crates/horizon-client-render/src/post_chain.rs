@@ -627,6 +627,9 @@ fn read_chain(
         Err(error) => {
             let entities = shaders.entities_for_chain(id);
             if entities.is_empty() {
+                if id == "minecraft:end_of_frame" && error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("Post effect {id}, resource {resource}: {error}"));
+                }
                 return Ok(None);
             }
             Err(format!(
@@ -634,6 +637,10 @@ fn read_chain(
             ))
         }
     }
+}
+
+fn effects_can_skip(effects: &[String], absent: impl FnOnce(&str) -> bool) -> bool {
+    effects.is_empty() || matches!(effects, [id] if id == "minecraft:end_of_frame" && absent(id))
 }
 
 impl PostEffects {
@@ -729,6 +736,18 @@ impl PostEffects {
             self.preloading = None;
             self.pending.clear();
         }
+    }
+
+    /// A cached miss for the default chain is valid only in the active resource generation.
+    pub(crate) fn can_skip_for_surface(post: Option<&Self>, req: &Request<'_>) -> bool {
+        effects_can_skip(req.effects, |id| {
+            post.is_some_and(|post| {
+                post.root.same_generation(req.root)
+                    && matches!(post.chains.get(id), Some(None))
+                    && !post.failed.contains(id)
+                    && !post.pending.contains(id)
+            })
+        })
     }
 
     /// Loads the `ids` chains (namespaced) not loaded yet and compiles their pipelines for
@@ -860,8 +879,9 @@ impl PostEffects {
             })
     }
 
-    /// `PostChain.load` for the file of `id`: `Ok(None)` when it does not exist,
-    /// except registered spectator chains, whose missing resources are diagnosed.
+    /// `PostChain.load` for the file of `id`. Read errors are optional except for
+    /// registered spectator chains; the default `minecraft:end_of_frame` chain is
+    /// optional only when its resource is not found.
     fn load(
         root: &ResourceSource,
         device: &wgpu::Device,
@@ -1837,6 +1857,16 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    #[test]
+    fn only_empty_or_confirmed_absent_default_effects_can_skip() {
+        let default = "minecraft:end_of_frame".to_owned();
+        let sole = std::slice::from_ref(&default);
+        assert!(effects_can_skip(&[], |_| unreachable!()));
+        assert!(!effects_can_skip(sole, |_| false));
+        assert!(effects_can_skip(sole, |_| true));
+        assert!(!effects_can_skip(&[default, "extra".into()], |_| true));
+    }
+
     const INVERT_THEN_BLIT: &str = r#"{
         "targets": { "swap": {} },
         "passes": [
@@ -2611,6 +2641,22 @@ mod effect_image_size_tests {
 
 #[cfg(test)]
 mod missing_resource_test {
+    #[test]
+    fn default_chain_is_optional_only_when_missing() {
+        use horizon_assets::resource_source::Resource;
+
+        let id = "minecraft:end_of_frame";
+        let path = "assets/minecraft/post_effect/end_of_frame.json";
+        let shaders = crate::spectator_shaders::SpectatorShaders::default();
+        let missing = super::ResourceSource::indexed(Default::default());
+        assert_eq!(super::read_chain(&missing, id, &shaders), Ok(None));
+
+        let unreadable =
+            super::ResourceSource::indexed([(path.into(), Resource::bytes(vec![0xff]))].into());
+        let error = super::read_chain(&unreadable, id, &shaders).unwrap_err();
+        assert!(error.contains(id) && error.contains(path) && error.contains("invalid utf-8"));
+    }
+
     #[test]
     fn an_unregistered_missing_chain_stays_optional() {
         let source = super::ResourceSource::indexed(Default::default());

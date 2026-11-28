@@ -354,15 +354,21 @@ impl Present for Applying<'_> {
             // The submit thread may still present to the old swapchain.
             r.queue.wait();
             let hdr = built.as_ref().or(r.hdr.as_ref());
+            let mut base = r.config.clone();
+            // A new encoding can configure before frame routing; a rollback keeps its usage.
+            if current != output.encoding {
+                base.usage = r.metal_normal_usage.unwrap_or(base.usage);
+            }
             let configured = Renderer::configure(
                 &r.device,
                 surface,
-                &surface_config(&r.config, output.encoding),
+                &surface_config(&base, output.encoding),
                 hdr.filter(|_| output.encoding.is_some()),
                 &r.device_lost,
             );
             r.frame_gen.refused = configured.is_err();
             configured?;
+            r.config.usage = base.usage;
             r.surface_unconfigured = false;
         }
         if output.encoding.is_none() {

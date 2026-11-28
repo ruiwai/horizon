@@ -1552,6 +1552,7 @@ pub struct Renderer {
     /// The window's swapchain; `None` when rendering offscreen (`--offscreen`). Shared
     /// with frame generation's present thread while it runs.
     surface: Option<Arc<wgpu::Surface<'static>>>,
+    metal_normal_usage: Option<wgpu::TextureUsages>,
     /// The surface `release_surface` set aside for the renderer that replaces
     /// this one on the same device: reused, not created again, as a new
     /// surface for the window can come back lost (Wayland on Mesa).
@@ -2065,7 +2066,7 @@ pub struct Renderer {
     /// first gets the swapchain a fresh configuration; later ones reattach
     /// the window, as a lost surface does.
     acquire_validation_failures: u32,
-    /// A surface from `recreate_surface` whose configuration failed. wgpu
+    /// A surface whose configuration failed and needs a retry. wgpu
     /// panics when such a surface is acquired from (it never had one that
     /// worked), so frames configure it again first and skip until it takes.
     surface_unconfigured: bool,
@@ -4736,6 +4737,10 @@ impl Renderer {
             display_fresh: false,
             instance,
             adapter,
+            metal_normal_usage: surface_setup::metal_normal_usage(
+                surface.is_some() && info.backend == wgpu::Backend::Metal,
+                &config,
+            ),
             surface: surface.map(Arc::new),
             spare_surface: std::sync::Mutex::new(None),
             offscreen,
@@ -5283,6 +5288,7 @@ impl Renderer {
             &self.device_lost,
         );
         if let Err(e) = &configured {
+            self.framebuffer_only_refused(false);
             log::warn!(
                 "Horizon renderer: the new window surface did not configure ({e}); retrying"
             );
@@ -6688,6 +6694,7 @@ impl Renderer {
             )
         {
             log::warn!("Horizon renderer: the window surface did not configure ({e})");
+            self.framebuffer_only_refused(false);
             self.frame_gen.refused = true;
             self.surface_refused();
         }
@@ -7808,6 +7815,7 @@ impl Renderer {
         let window = [self.config.width, self.config.height];
         let mut config = self.config.clone();
         [config.width, config.height] = size;
+        config.usage = self.metal_normal_usage.unwrap_or(config.usage);
         config.usage |= wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
         // A frame the overlays draw on past 8 bits (the layered float frame), read
         // back through an 8-bit copy (`take_readback`). A 0.2 pack's float frame in SDR keeps
@@ -7932,6 +7940,9 @@ impl Renderer {
         }
         if self.suspended {
             return self.refuse(NotDrawn::Suspended);
+        }
+        if !self.choose_surface_usage(frame) {
+            return self.refuse(NotDrawn::Unconfigured);
         }
         // A window frame without the room for a target it draws into is skipped before it takes
         // a swapchain image, and tried again on the next (#13624). A scaled screenshot's frame
@@ -12705,9 +12716,12 @@ impl Renderer {
             let first = overlay.first_crosshair;
             pass.draw(0..4, first..first + overlay.crosshair);
         }
-        let wants_blur = frame
-            .menu_blur
-            .filter(|_| self.config.usage.contains(wgpu::TextureUsages::COPY_SRC));
+        let wants_blur = frame.menu_blur.filter(|_| {
+            self.metal_normal_usage
+                .filter(|_| self.surface.is_none())
+                .unwrap_or(self.config.usage)
+                .contains(wgpu::TextureUsages::COPY_SRC)
+        });
         // Without the room for its targets (#13624) the menu draws over the frame unblurred;
         // the next screen that blurs tries again.
         let mut menu_blur = wants_blur;
