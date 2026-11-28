@@ -10085,6 +10085,8 @@ impl Renderer {
                 let lods = &self.lods;
                 let (sorted, lists) = (&self.sorted_indices, &self.world_views.sections);
                 let phase2 = self.cull.as_ref().filter(|_| culling).map(|c| &c.phase2);
+                // Reuse this frame's near and LOD rows; flat shadows still need the fade code.
+                let (near_origins, lod_origins) = self.origins[..listed].split_at(visible.len());
                 crate::spans::time("flatten", || {
                     flat.prepare(
                         &self.device,
@@ -10100,19 +10102,24 @@ impl Renderer {
                         self.translucent_arena.is_some(),
                         visible
                             .iter()
-                            .chain(&shadow_visible)
-                            .chain(lists.sections())
-                            .filter_map(|v| {
-                                let section = sections.get(v.slot);
-                                let code = fade_code(section, &v.key);
-                                Some((
-                                    section.flat_id?,
-                                    section_instance(v.origin, code, visibility(v.key)),
-                                ))
-                            })
-                            .chain(visible_lods.iter().filter_map(|v| {
+                            .zip(near_origins)
+                            .filter_map(|(v, row)| Some((sections.get(v.slot).flat_id?, *row)))
+                            .chain(
+                                shadow_visible
+                                    .iter()
+                                    .chain(lists.sections())
+                                    .filter_map(|v| {
+                                        let section = sections.get(v.slot);
+                                        let code = fade_code(section, &v.key);
+                                        Some((
+                                            section.flat_id?,
+                                            section_instance(v.origin, code, visibility(v.key)),
+                                        ))
+                                    }),
+                            )
+                            .chain(visible_lods.iter().zip(lod_origins).filter_map(|(v, row)| {
                                 let id = lods[&v.key].drawn().flat_id?;
-                                Some((id, lod::instance(v.origin, v.fade)))
+                                Some((id, *row))
                             })),
                         |page| sorted.buffer(page).clone(),
                         self.own_timing.as_mut(),
