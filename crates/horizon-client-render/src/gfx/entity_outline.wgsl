@@ -1,5 +1,5 @@
 // The entity_outline post chain (post_effect/entity_outline.json) over the silhouettes of
-// the glowing entities, then RenderTarget.blitAndBlendToTexture onto the frame.
+// the glowing entities, with the upward blur blended straight onto the frame.
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var source_sampler: sampler;
 
@@ -50,11 +50,8 @@ fn blur(uv: vec2<f32>, step: vec2<f32>) -> vec4<f32> {
 }
 
 // BlurDir (0, 1): up the screen in GL's bottom-up textures, towards row 0 here.
-@fragment fn fs_blur_y(in: PostOut) -> @location(0) vec4<f32> {
-    return blur(in.uv, vec2(0.0, -1.0 / f32(textureDimensions(source).y)));
-}
-
-// blit_screen.fsh, blended by RenderPipelines.ENTITY_OUTLINE_BLIT.
-@fragment fn fs_blit(in: PostOut) -> @location(0) vec4<f32> {
-    return tap(in.uv);
+@fragment fn fs_blur_y_blit(in: PostOut) -> @location(0) vec4<f32> {
+    let blurred = blur(in.uv, vec2(0.0, -1.0 / f32(textureDimensions(source).y)));
+    // Emulate the former RGBA8 unorm intermediate before blending.
+    return unpack4x8unorm(pack4x8unorm(blurred));
 }

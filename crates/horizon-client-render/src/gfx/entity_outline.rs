@@ -1,8 +1,8 @@
 //! The entity outline (`LevelRenderer.entityOutlineTarget`): the glowing entities'
 //! silhouettes in their team colours, drawn without depth so walls do not hide them
 //! (`RenderTypes.outline`), the `entity_outline` post chain over them (`entity_sobel`, then
-//! `entity_outline_box_blur` across and up), and `LevelRenderer.blitEntityOutline` onto
-//! the frame after the hand.
+//! `entity_outline_box_blur` across and up). The upward blur blends directly onto the
+//! frame after the hand (`LevelRenderer.blitEntityOutline`).
 use super::Vertex;
 
 /// `entityOutlineTarget`'s `GpuFormat.RGBA8_UNORM`.
@@ -14,15 +14,14 @@ struct Targets {
     outline: wgpu::TextureView,
     /// The chain's `swap` target.
     swap: wgpu::TextureView,
-    /// What each pass reads: the outline (nearest), swap (bilinear), the outline
-    /// (bilinear), swap (nearest).
-    groups: [wgpu::BindGroup; 4],
+    /// What each pass reads: outline (nearest), swap (bilinear), outline (bilinear).
+    groups: [wgpu::BindGroup; 3],
 }
 
 pub(super) struct EntityOutline {
     silhouette: wgpu::RenderPipeline,
-    /// Sobel, blur across, blur up (into `FORMAT`) and the blended blit (onto the frame).
-    passes: [wgpu::RenderPipeline; 4],
+    /// Sobel, blur across, and blur up with blending onto the frame.
+    passes: [wgpu::RenderPipeline; 3],
     layout: wgpu::BindGroupLayout,
     nearest: wgpu::Sampler,
     bilinear: wgpu::Sampler,
@@ -155,8 +154,7 @@ impl EntityOutline {
             passes: [
                 pass("fs_sobel", FORMAT.into()),
                 pass("fs_blur_x", FORMAT.into()),
-                pass("fs_blur_y", FORMAT.into()),
-                pass("fs_blit", blit),
+                pass("fs_blur_y_blit", blit),
             ],
             layout,
             nearest: sampler("Entity outline nearest", wgpu::FilterMode::Nearest),
@@ -282,7 +280,6 @@ impl EntityOutline {
             group(&outline, &self.nearest),
             group(&swap, &self.bilinear),
             group(&outline, &self.bilinear),
-            group(&swap, &self.nearest),
         ];
         Targets {
             size,
@@ -331,13 +328,11 @@ impl EntityOutline {
                 pass.draw_indexed(0..quads * 6, first as i32, 0..1);
             }
         }
-        // post_effect/entity_outline.json; its last pass only copies swap back to the
-        // outline target, so the blit reads swap.
+        // The final pass blends the upward blur without a round trip through swap.
         let steps = [
             ("Entity outline sobel", &t.swap, clear),
             ("Entity outline blur across", &t.outline, clear),
-            ("Entity outline blur up", &t.swap, clear),
-            ("Entity outline blit", frame, wgpu::LoadOp::Load),
+            ("Entity outline blur up + blit", frame, wgpu::LoadOp::Load),
         ];
         for (i, (label, view, load)) in steps.into_iter().enumerate() {
             let mut pass = begin(encoder, label, view, load, timing.as_deref_mut());
