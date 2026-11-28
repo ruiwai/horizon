@@ -161,13 +161,19 @@ Not implemented: anisotropic filtering (wgpu needs linear magnification for it, 
 
 It runs only in frames drawn flat (Metal past `flat::MIN_SECTIONS` sections in view, or `HORIZON_FLAT_DRAWS=1` elsewhere), with or without occlusion culling. Frames with a shader pack's terrain, one of Horizon's own packs with a material stage or a shadow pass, a pack's surface target, and the title screen keep the normal solid passes, as do translucent terrain and the water mirror's own pass.
 
-## Metal framebuffer-only (experimental)
+## Metal upload and framebuffer optimizations
 
-`HORIZON_METAL_FRAMEBUFFER_ONLY=1` opts in at renderer creation on macOS Metal. Ordinary SDR world frames on
+Flat terrain draws on Metal compare 64-row pages of the CPU origin table and skip uploads for unchanged pages.
+This is on by default for Metal Flat with no separate toggle (`HORIZON_FLAT_DRAWS=0` disables Flat itself).
+It retains one extra reusable CPU table (16 bytes per row of capacity, including unused IDs;
+capacity can outlast a world), with no additional GPU buffer.
+
+Framebuffer-only is enabled by default at renderer creation on eligible macOS Metal surfaces.
+Set `HORIZON_METAL_FRAMEBUFFER_ONLY=0` to opt out (`1` still enables it). Ordinary SDR world frames on
 non-sRGB BGRA8 or RGBA8 surface textures use render-attachment-only drawables. Compatibility frames restore the
 normal usage for features such as shader packs, menu blur, screenshots, and frame generation. Usage transitions
 can wait for queued work; offscreen rendering does not switch the surface. If a transition is refused, the
-experiment is disabled for the rest of the process. There is no known FPS gain.
+optimization is disabled for the rest of the process. No FPS gain has been measured for either change.
 An unresolved `minecraft:end_of_frame` uses normal usage; a sole request can use attachment-only after a cached
 miss in that resource generation. Non-blurred in-world UI can use attachment-only if nothing needs a copy.
 

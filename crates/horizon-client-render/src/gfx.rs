@@ -4495,7 +4495,7 @@ impl Renderer {
                 // Only a shader pack's terrain and shadow pass draw flat here.
                 usize::MAX
             };
-            flat::Flat::new(
+            let mut flat = flat::Flat::new(
                 &device,
                 &bindings,
                 arena.page_vertices(),
@@ -4511,7 +4511,9 @@ impl Renderer {
                 |layout, label, vertex, fragment, cull| {
                     solid_in(layout, label, vertex, fragment, &[], cull)
                 },
-            )
+            );
+            flat.previous_origins = (info.backend == wgpu::Backend::Metal).then(Vec::new);
+            flat
         });
         // With flat draws' page groups the per-section solid draws read their vertices from
         // the page too (`Flat::page_group`), in either layout of the solid quads
@@ -5175,6 +5177,9 @@ impl Renderer {
     /// After a frame given up whose uploads never reached the GPU (#13624): what frames upload
     /// only when it changes is uploaded again.
     fn upload_again(&mut self) {
+        if let Some(flat) = &mut self.flat {
+            flat.forget_origins();
+        }
         self.lightmap_uploaded = false;
         self.lightmap_key = None;
         self.static_entity_catalog_revision = 0;
@@ -12418,6 +12423,9 @@ impl Renderer {
             self.given_up = 0;
         }
         let failed = checks.and_then(GpuChecks::pop);
+        if let Some(flat) = self.flat.as_mut().filter(|_| failed.is_some()) {
+            flat.forget_origins();
+        }
         if let Some((request, buffer)) = readback {
             // Out of memory on the way: the PNG would be black; taken again at half the size.
             if let Some(e) = failed {

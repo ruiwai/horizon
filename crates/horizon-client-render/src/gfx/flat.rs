@@ -58,6 +58,8 @@ const QUADS: u32 = u32::MAX;
 /// (`view_sections::Sections::marks`).
 pub const MARKS: usize = 2 + 2 * crate::render_views::MAX_WORLD_VIEWS;
 const GROUP_LIMIT: u32 = 65535;
+const ORIGIN_PAGE_BYTES: usize = 64 * size_of::<[f32; 4]>();
+const MAX_ORIGIN_RUNS: usize = 8;
 /// The page keys of the translucent arena (`Renderer::translucent_arena`, Translucent
 /// Batching): its page plus this. The section arena's pages are their own keys, all far
 /// below it. A call names its key: its vertices come from that arena's page.
@@ -131,6 +133,8 @@ pub struct Flat {
     origins: wgpu::Buffer,
     origin_capacity: u64,
     origin_data: Vec<[f32; 4]>,
+    /// Metal only. An empty table forces the next nonempty upload to be full.
+    pub(super) previous_origins: Option<Vec<[f32; 4]>>,
     /// The frame's index list.
     pub indices: wgpu::Buffer,
     index_capacity: u64,
@@ -305,6 +309,40 @@ fn grown(
     super::frame_targets::made(device, super::frame_targets::Kind::Buffers, || {
         buffer(device, label, size, usage)
     })
+}
+
+/// Byte ranges to copy, planned before recording any copies so a ninth run can
+/// fall back to one full upload. Comparing bytes preserves all float bit patterns.
+fn origin_uploads(current: &[u8], previous: &[u8]) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut runs = [const { 0..0 }; MAX_ORIGIN_RUNS];
+    let mut count = 0;
+    if !current.is_empty() && current.len() != previous.len() {
+        runs[0] = 0..current.len();
+        count = 1;
+    } else {
+        for (page, (now, old)) in current
+            .chunks(ORIGIN_PAGE_BYTES)
+            .zip(previous.chunks(ORIGIN_PAGE_BYTES))
+            .enumerate()
+        {
+            if now == old {
+                continue;
+            }
+            let start = page * ORIGIN_PAGE_BYTES;
+            let end = start + now.len();
+            if count > 0 && runs[count - 1].end == start {
+                runs[count - 1].end = end;
+            } else if count == MAX_ORIGIN_RUNS {
+                runs[0] = 0..current.len();
+                count = 1;
+                break;
+            } else {
+                runs[count] = start..end;
+                count += 1;
+            }
+        }
+    }
+    runs.into_iter().take(count)
 }
 
 fn buffer(
@@ -609,6 +647,7 @@ impl Flat {
             origins: buffer(device, "Section origins by id", 16, storage_usage),
             origin_capacity: 1,
             origin_data: Vec::new(),
+            previous_origins: None,
             indices: buffer(
                 device,
                 "Flat section indices",
@@ -710,7 +749,13 @@ impl Flat {
     pub fn remove(&mut self, id: u32) {
         self.free_ids.push(id);
     }
+    pub(super) fn forget_origins(&mut self) {
+        if let Some(previous) = &mut self.previous_origins {
+            previous.clear();
+        }
+    }
     pub fn clear(&mut self) {
+        self.forget_origins();
         self.pages.clear();
         self.groups.clear();
         self.phase2_group = None;
@@ -750,15 +795,25 @@ impl Flat {
         origins: impl Iterator<Item = (u32, [f32; 4])>,
     ) -> bool {
         self.origin_data.clear();
+        if self.previous_origins.is_some()
+            && self.origin_data.try_reserve(self.next_id as usize).is_err()
+        {
+            return false;
+        }
         self.origin_data.resize(self.next_id as usize, [0.0; 4]);
         for (id, o) in origins {
             let id = id as usize;
             if self.origin_data.len() <= id {
+                let more = id + 1 - self.origin_data.len();
+                if self.previous_origins.is_some() && self.origin_data.try_reserve(more).is_err() {
+                    return false;
+                }
                 self.origin_data.resize(id + 1, [0.0; 4]);
             }
             self.origin_data[id] = o;
         }
-        if self.origin_data.len() as u64 > self.origin_capacity {
+        let grew = self.origin_data.len() as u64 > self.origin_capacity;
+        if grew {
             let capacity = (self.origin_data.len() as u64).next_power_of_two();
             let usage = wgpu::BufferUsages::STORAGE;
             let Some(origins) = grown(device, "Section origins by id", capacity * 16, usage) else {
@@ -770,7 +825,14 @@ impl Flat {
                 page.group = None;
             }
         }
-        if !self.origin_data.is_empty() {
+        if let Some(previous) = &mut self.previous_origins {
+            let current = bytemuck::cast_slice(&self.origin_data);
+            let old = if grew { &[][..] } else { previous.as_slice() };
+            for range in origin_uploads(current, bytemuck::cast_slice(old)) {
+                uploads.buffer(encoder, &self.origins, range.start as u64, &current[range]);
+            }
+            std::mem::swap(previous, &mut self.origin_data);
+        } else if !self.origin_data.is_empty() {
             uploads.buffer(
                 encoder,
                 &self.origins,
@@ -1267,6 +1329,57 @@ impl Flat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check_origin_uploads(
+        current: &[[f32; 4]],
+        previous: &[[f32; 4]],
+        expected: &[std::ops::Range<usize>],
+    ) {
+        let current: &[u8] = bytemuck::cast_slice(current);
+        let previous: &[u8] = bytemuck::cast_slice(previous);
+        let mut destination = previous.to_vec();
+        destination.resize(current.len(), 0xff);
+        let runs: Vec<_> = origin_uploads(current, previous).collect();
+        assert_eq!(runs, expected);
+        for range in runs {
+            destination[range.clone()].copy_from_slice(&current[range]);
+        }
+        assert_eq!(destination, current);
+    }
+
+    #[test]
+    fn flat_origin_uploads_skip_equal_bits_and_coalesce_dirty_pages() {
+        let mut old = vec![[0.0; 4]; 64 * 4 + 3];
+        old[128][0] = f32::from_bits(0x7fc0_0001);
+        let mut current = old.clone();
+        check_origin_uploads(&current, &old, &[]);
+        current[64][0] = -0.0;
+        current[128][0] = f32::from_bits(0x7fc0_0002);
+        current[258][3] = 1.0;
+        check_origin_uploads(&current, &old, &[1024..3072, 4096..4144]);
+    }
+
+    #[test]
+    fn flat_origin_uploads_fall_back_after_eight_runs() {
+        let old = vec![[0.0; 4]; 64 * 17];
+        let mut current = old.clone();
+        let eight = std::array::from_fn::<_, 8, _>(|i| i * 2048..i * 2048 + 1024);
+        for run in &eight {
+            current[run.start / 16][0] = 1.0;
+        }
+        check_origin_uploads(&current, &old, &eight);
+        current[64 * 16][0] = 1.0;
+        check_origin_uploads(&current, &old, std::slice::from_ref(&(0..17408)));
+    }
+
+    #[test]
+    fn flat_origin_uploads_first_invalidated_resized_and_empty() {
+        let current = [[1.0; 4]; 65];
+        for old in [&[][..], &current[..64], &[[1.0; 4]; 66][..]] {
+            check_origin_uploads(&current, old, std::slice::from_ref(&(0..1040)));
+        }
+        check_origin_uploads(&[], &current, &[]);
+    }
 
     #[test]
     fn adreno_draws_flat_under_dx12_only() {

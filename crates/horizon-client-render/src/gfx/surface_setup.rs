@@ -25,7 +25,7 @@ pub(super) fn metal_normal_usage(
         && metal_window
         && matches!(config.format, Bgra8Unorm | Rgba8Unorm)
         && !FRAMEBUFFER_ONLY_REFUSED.load(Ordering::Relaxed)
-        && std::env::var_os("HORIZON_METAL_FRAMEBUFFER_ONLY").is_some_and(|value| value == "1"))
+        && std::env::var_os("HORIZON_METAL_FRAMEBUFFER_ONLY").is_none_or(|value| value != "0"))
     .then_some(config.usage)
 }
 
